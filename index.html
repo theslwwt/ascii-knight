@@ -1,0 +1,444 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASCII Knight</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  #panel {
+    position: fixed; left: 14px; bottom: 14px; padding: 10px 12px; width: 262px;
+    font: 11px/1.5 "Cascadia Mono", Consolas, "Courier New", monospace; color: #a6a6a6;
+    background: rgba(8, 8, 8, 0.74); border: 1px solid #2a2a2a; border-radius: 6px;
+    user-select: none; transition: opacity 0.25s;
+  }
+  #panel.hidden { opacity: 0; pointer-events: none; }
+  #panel h1 { margin: 0 0 6px; font-size: 11px; font-weight: 600; letter-spacing: 0.14em; color: #ececec; }
+  #panel label { display: grid; grid-template-columns: 70px 1fr 34px; align-items: center; gap: 6px; }
+  #panel input[type=range] { width: 100%; accent-color: #dcdcdc; height: 12px; }
+  #panel .row { display: flex; gap: 6px; margin-top: 7px; flex-wrap: wrap; }
+  #panel button {
+    font: inherit; color: #dcdcdc; background: #141414; border: 1px solid #343434; border-radius: 4px;
+    padding: 2px 8px; cursor: pointer;
+  }
+  #panel button:hover { border-color: #707070; }
+  #panel button.on { background: #dcdcdc; color: #080808; border-color: #dcdcdc; }
+  #panel .hint { margin-top: 7px; color: #6a6a6a; }
+  #fail { position: fixed; inset: 0; display: none; place-items: center; color: #a6a6a6; font: 14px monospace; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="panel">
+  <h1>ASCII KNIGHT</h1>
+  <label>Bloom <input id="bloom" type="range" min="0" max="1" step="0.01" value="0.42"><span id="bloomV"></span></label>
+  <label>Char size <input id="char" type="range" min="0.4" max="1.6" step="0.05" value="0.6"><span id="charV"></span></label>
+  <label>Zoom <input id="zoom" type="range" min="-0.7" max="2.3" step="0.01" value="0"><span id="zoomV"></span></label>
+  <div class="row" id="modes">
+    <button data-mode="sway" class="on">Sway</button>
+    <button data-mode="orbit">Orbit</button>
+    <button data-mode="still">Still</button>
+  </div>
+  <div class="row">
+    <button id="flap">Flap wings</button>
+    <button id="surge">Sword flare</button>
+    <button id="pause">Pause</button>
+    <button id="reset">Reset view</button>
+    <button id="rain" class="on">Rain</button>
+    <button id="wings" class="on">Wings: flow + dust</button>
+    <button id="gap">Outline gap</button>
+    <button id="dim">Dim wings</button>
+    <button id="shadows" class="on">Shadows</button>
+    <button id="hud" class="on">Status line</button>
+  </div>
+  <div class="hint">Wheel: zoom. Drag: turn. Right-drag: move. Double-click: reset. F flap, S sword flare, Space pause, H hide.</div>
+  <div class="hint" id="refsLink" hidden><a href="refs.html" style="color:#dcdcdc">References &rarr;</a></div>
+</div>
+<div id="fail">WebGL2 is not available in this browser.</div>
+
+<script src="src/core.js"></script>
+<script src="src/film.js"></script>
+<script>
+(() => {
+  'use strict';
+  const canvas = document.getElementById('view');
+  const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: true });
+  if (!gl) { document.getElementById('fail').style.display = 'grid'; return; }
+
+  // ?t=12 freezes the scene at that second (for stills); ?yaw, ?pitch, ?char, ?bloom, ?mode, ?flap, ?ui=0, ?seed
+  const Q = new URLSearchParams(location.search);
+  const num = (k, d) => (Q.has(k) && isFinite(parseFloat(Q.get(k))) ? parseFloat(Q.get(k)) : d);
+  const frozenAt = Q.has('t') ? num('t', 0) : null;
+  const S = {
+    bloom: num('bloom', 0.42), charSize: num('char', 0.85), mode: Q.get('mode') || 'sway',
+    paused: false, hud: Q.get('hud') !== '0', rain: Q.get('rain') !== '0', gap: Q.get('gap') !== '0', wings: Math.max(0, Math.min(8, Math.round(num('wings', 8)))), light: num('light', 0), dim: Q.get('dim') === '1', shadows: Q.get('shadows') !== '0',
+    zoom: num('zoom', 1), panX: num('panx', 0), panY: num('pany', 0), yaw: num('yaw', 0), pitch: num('pitch', 0), seed: num('seed', 7),
+  };
+  if (Q.get('ui') === '0') document.getElementById('panel').classList.add('hidden');
+  // the page of concept pictures exists only in the author's working copy
+  if (/^(127\.0\.0\.1|localhost)$/.test(location.hostname)) document.getElementById('refsLink').hidden = false;
+
+  const VS = `#version 300 es
+  void main() {
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+  }`;
+  // One full-screen pass: every pixel finds its cell, looks the cell's character up in the atlas
+  // and takes the blurred light of the grid for the bloom.
+  const FS = `#version 300 es
+  precision highp float;
+  uniform sampler2D uCells, uGlow, uAtlas;
+  uniform vec2 uRes, uOrigin, uCell, uGrid;
+  uniform float uBloom;
+  out vec4 o;
+  void main() {
+    vec2 frag = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
+    vec2 px = frag - uOrigin;
+    vec2 cf = px / uCell;
+    vec2 guv = cf / uGrid;
+    // plain black behind everything: no shaft of light from above
+    vec3 col = vec3(0.0);
+    vec3 halo = texture(uGlow, guv).rgb;
+    col += halo * uBloom * 1.15;
+    ivec2 ci = ivec2(floor(cf));
+    if (ci.x >= 0 && ci.y >= 0 && ci.x < int(uGrid.x) && ci.y < int(uGrid.y)) {
+      vec4 c = texelFetch(uCells, ci, 0);
+      int gi = int(c.a * 255.0 + 0.5);
+      if (gi > 0) {
+        ivec2 lp = ivec2(floor(px)) - ci * ivec2(uCell);
+        float a = texelFetch(uAtlas, ivec2(gi * int(uCell.x) + lp.x, lp.y), 0).r;
+        col = mix(col, c.rgb, a) + c.rgb * a * uBloom * 0.30;
+      }
+    }
+    o = vec4(col, 1.0);
+  }`;
+
+  function shader(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  const prog = gl.createProgram();
+  gl.attachShader(prog, shader(gl.VERTEX_SHADER, VS));
+  gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, FS));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  gl.useProgram(prog);
+  const U = {};
+  for (const n of ['uCells', 'uGlow', 'uAtlas', 'uRes', 'uOrigin', 'uCell', 'uGrid', 'uBloom']) U[n] = gl.getUniformLocation(prog, n);
+  gl.bindVertexArray(gl.createVertexArray());
+
+  function tex(unit, filter) {
+    const t = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return t;
+  }
+  const cellTex = tex(0, gl.NEAREST), glowTex = tex(1, gl.LINEAR), atlasTex = tex(2, gl.NEAREST);
+  gl.uniform1i(U.uCells, 0); gl.uniform1i(U.uGlow, 1); gl.uniform1i(U.uAtlas, 2);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+
+  const FONT = '"Cascadia Mono", "Cascadia Code", Consolas, "Lucida Console", "Courier New", monospace';
+  let scene = null, cw = 0, ch = 0, cols = 0, rows = 0, ox = 0, oy = 0, density = 1;
+  let applyStand = null, standData = null, applyPartsLater = null;     // set below when the address asks for one mesh alone
+
+  /** The 95 printable characters side by side, each exactly one cell. */
+  function makeAtlas(cw, ch) {
+    const cv = document.createElement('canvas');
+    cv.width = cw * 96; cv.height = ch;
+    const g = cv.getContext('2d');
+    g.fillStyle = '#000'; g.fillRect(0, 0, cv.width, cv.height);
+    // size the font so that one advance is exactly one cell
+    g.font = '600 100px ' + FONT;
+    const ratio = g.measureText('0').width / 100 || 0.6;
+    const size = cw / ratio;
+    g.font = '600 ' + size + 'px ' + FONT;
+    const m = g.measureText('Mg|');
+    const asc = m.fontBoundingBoxAscent || size * 0.8, desc = m.fontBoundingBoxDescent || size * 0.2;
+    const base = Math.round((ch - (asc + desc)) / 2 + asc);
+    g.fillStyle = '#fff'; g.textBaseline = 'alphabetic';
+    for (let i = 1; i < 95; i++) {
+      g.save(); g.beginPath(); g.rect(i * cw, 0, cw, ch); g.clip();
+      g.fillText(String.fromCharCode(32 + i), i * cw, base);
+      g.restore();
+    }
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, cv);
+  }
+
+  function layout() {
+    const dpr = window.devicePixelRatio || 1;
+    const W = Math.max(16, Math.round(canvas.clientWidth * dpr)), H = Math.max(16, Math.round(canvas.clientHeight * dpr));
+    canvas.width = W; canvas.height = H;
+    // at least about 110 columns and 60 rows at the default size, whichever asks for smaller cells
+    const base = Math.max(Math.round(Math.min(W / dpr / 110, H / dpr / 60 / 2) * dpr), 4);
+    const ncw = Math.max(Math.round(base * S.charSize), 2);
+    density = base / ncw;
+    if (ncw !== cw) { cw = ncw; ch = cw * 2; makeAtlas(cw, ch); }
+    const nc = Math.ceil(W / cw), nr = Math.ceil(H / ch);
+    ox = Math.round((W - nc * cw) / 2); oy = Math.round((H - nr * ch) / 2);
+    if (!scene || nc !== cols || nr !== rows) {
+      const old = scene;
+      cols = nc; rows = nr;
+      scene = new AsciiKnight.Scene(cols, rows, { seed: S.seed, density });
+      if (old) {
+        // the same moment, on the new grid
+        for (const k of ['time', 'fold', 'flapT', 'nextFx', 'fxTurn', 'surge', 'swell', 'swellLag', 'shock', 'headYaw', 'headPitch', 'gust', 'motes', 'fallen']) scene[k] = old[k];
+      }
+      if (applyStand) applyStand();
+      if (applyPartsLater) applyPartsLater();
+    }
+    scene.density = density;
+    gl.viewport(0, 0, W, H);
+  }
+
+  function draw() {
+    scene.camMode = S.mode; scene.userYaw = S.yaw; scene.userPitch = S.pitch; scene.showHUD = S.hud; scene.showRain = S.rain; scene.showGap = S.gap; scene.wingLook = S.wings; scene.handWings = S.wings === 7; scene.lightTurn = S.light; scene.wingDim = S.dim ? 0.58 : 1; scene.showShadows = S.shadows;
+    scene.zoom = S.zoom; scene.panX = S.panX; scene.panY = S.panY;
+    const t0 = performance.now();
+    scene.render();
+    const ms = performance.now() - t0;
+    scene.ms = scene.ms > 0 ? scene.ms * 0.9 + ms * 0.1 : ms;
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, cellTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, cols, rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, scene.cells);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, glowTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, cols, rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, scene.glow);
+    gl.uniform2f(U.uRes, canvas.width, canvas.height);
+    gl.uniform2f(U.uOrigin, ox, oy);
+    gl.uniform2f(U.uCell, cw, ch);
+    gl.uniform2f(U.uGrid, cols, rows);
+    gl.uniform1f(U.uBloom, S.bloom);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  // ---- controls
+  const $ = (id) => document.getElementById(id);
+  const bloom = $('bloom'), chr = $('char');
+  bloom.value = S.bloom; chr.value = S.charSize;
+  const zoomEl = $('zoom');
+  const labels = () => {
+    $('bloomV').textContent = (+bloom.value).toFixed(2); $('charV').textContent = Math.round(chr.value * 100) + '%';
+    zoomEl.value = Math.log(S.zoom); $('zoomV').textContent = S.zoom.toFixed(1) + 'x';
+  };
+  labels();
+  bloom.oninput = () => { S.bloom = +bloom.value; labels(); };
+  chr.oninput = () => { S.charSize = +chr.value; labels(); layout(); };
+  const setMode = (m) => { S.mode = m; document.querySelectorAll('#modes button').forEach((b) => b.classList.toggle('on', b.dataset.mode === m)); };
+  document.querySelectorAll('#modes button').forEach((b) => (b.onclick = () => setMode(b.dataset.mode)));
+  setMode(S.mode);
+  $('flap').onclick = () => scene.flap();
+  $('surge').onclick = () => scene.surgeNow();
+  const setPause = (p) => { S.paused = p; $('pause').classList.toggle('on', p); };
+  $('pause').onclick = () => setPause(!S.paused);
+  $('hud').onclick = () => { S.hud = !S.hud; $('hud').classList.toggle('on', S.hud); };
+  $('hud').classList.toggle('on', S.hud);
+  $('shadows').onclick = () => { S.shadows = !S.shadows; $('shadows').classList.toggle('on', S.shadows); };
+  $('shadows').classList.toggle('on', S.shadows);
+  // ---- zoom and move. The grid of characters stays as it is, so coming closer shows more of the model.
+  const ZMIN = 0.5, ZMAX = 10;
+  const clampPan = () => { S.panX = Math.max(-3, Math.min(3, S.panX)); S.panY = Math.max(-1.6, Math.min(1.6, S.panY)); };
+  /** Zoom to z, keeping the point of the scene under (px, py) of the page where it is. */
+  function zoomAt(z, px, py) {
+    z = Math.max(ZMIN, Math.min(ZMAX, z));
+    const dpr = window.devicePixelRatio || 1, r = canvas.getBoundingClientRect();
+    const cx = ((px - r.left) * dpr - ox) / cw - cols / 2, cy = ((py - r.top) * dpr - oy) / ch - rows / 2;
+    const k0 = scene.unitRows, k1 = k0 * z / S.zoom;
+    S.panX += cx / 2 * (1 / k0 - 1 / k1); S.panY -= cy * (1 / k0 - 1 / k1);
+    S.zoom = z; clampPan(); labels();
+  }
+  const centre = () => { const r = canvas.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const d = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+    zoomAt(S.zoom * Math.exp(-d * 0.0016), e.clientX, e.clientY);
+  }, { passive: false });
+  zoomEl.oninput = () => { const c = centre(); zoomAt(Math.exp(+zoomEl.value), c[0], c[1]); };
+  const resetView = () => { S.zoom = 1; S.panX = 0; S.panY = 0; S.yaw = 0; S.pitch = 0; labels(); };
+  $('reset').onclick = resetView;
+  canvas.addEventListener('dblclick', resetView);
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  $('rain').onclick = () => { S.rain = !S.rain; $('rain').classList.toggle('on', S.rain); };
+  $('rain').classList.toggle('on', S.rain);
+  const WING_NAMES = ['mesh light', 'feathers', 'flow', 'code', 'ink', 'dust', 'blades', 'hand-built', 'flow + dust'];
+  const wingLabel = () => { $('wings').textContent = 'Wings: ' + WING_NAMES[S.wings]; };
+  $('wings').onclick = () => { S.wings = (S.wings + 1) % WING_NAMES.length; wingLabel(); };
+  wingLabel();
+  for (const k of ['gap', 'dim']) {
+    $(k).onclick = () => { S[k] = !S[k]; $(k).classList.toggle('on', S[k]); };
+    $(k).classList.toggle('on', S[k]);
+  }
+  addEventListener('keydown', (e) => {
+    if (e.code === 'KeyF') scene.flap();
+    else if (e.code === 'KeyS') scene.surgeNow();
+    else if (e.code === 'Space') { setPause(!S.paused); e.preventDefault(); }
+    else if (e.code === 'KeyH') $('panel').classList.toggle('hidden');
+    else if (e.key === '+' || e.key === '=') { const c = centre(); zoomAt(S.zoom * 1.25, c[0], c[1]); }
+    else if (e.key === '-' || e.key === '_') { const c = centre(); zoomAt(S.zoom / 1.25, c[0], c[1]); }
+    else if (e.key === '0') resetView();
+  });
+  let drag = null;
+  canvas.addEventListener('pointerdown', (e) => {
+    drag = { x: e.clientX, y: e.clientY, yaw: S.yaw, pitch: S.pitch, panX: S.panX, panY: S.panY, move: e.button !== 0 || e.shiftKey };
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* a made-up pointer in the self test */ }
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    if (drag.move) {
+      // move the picture: as far as the pointer went, in the scene's own units
+      const dpr = window.devicePixelRatio || 1, k = scene.unitRows;
+      S.panX = drag.panX - (e.clientX - drag.x) * dpr / cw / 2 / k; S.panY = drag.panY + (e.clientY - drag.y) * dpr / ch / k;
+      clampPan();
+      return;
+    }
+    S.yaw = drag.yaw - (e.clientX - drag.x) * 0.006 / Math.sqrt(S.zoom);
+    S.pitch = Math.max(-0.45, Math.min(0.9, drag.pitch + (e.clientY - drag.y) * 0.004 / Math.sqrt(S.zoom)));
+  });
+  canvas.addEventListener('pointerup', () => { drag = null; });
+  addEventListener('resize', layout);
+
+  // ---- run
+  layout();
+  window.knight = { state: S, get scene() { return scene; } };     // for looking inside from the console
+  // generated parts: each file that exists replaces the hand-built part (?parts=0 keeps the hand-built knight)
+  // file and how its connected pieces are coloured, largest piece first
+  const ST = AsciiKnight.ST;
+  const PARTS = {
+    helmet: ['helmet_a', [ST.VELVET, ST.STEEL, ST.GOLD], 1],      // plume, shell, hinge
+    // torso, arm, arm, leg, leg, hips, elbow, elbow, pauldron, pauldron, then small fittings
+    body: ['body_a', [ST.STEEL], 1],
+    // guard wing, guard wing, pommel, blade, halo, guard centre, grip
+    sword: ['sword_a1', [ST.FEATHER, ST.FEATHER, ST.GOLD, ST.BLADE, ST.GOLD, ST.GOLD, ST.STEEL], 5],
+    wing: ['wing_a', [ST.FEATHER], 3],
+    cape: ['cape_a', [ST.VELVET], 2],
+  };
+  const partData = {};
+  const applyParts = () => { for (const k in partData) scene.addMesh(k, partData[k], PARTS[k][1], PARTS[k][2]); scene.useMeshes = Q.get('parts') !== '0'; };
+  for (const k in PARTS) {
+    const x = new XMLHttpRequest();
+    x.open('GET', 'meshes/' + PARTS[k][0] + '.json', false);
+    try { x.send(); if (x.status === 200) partData[k] = JSON.parse(x.responseText); } catch (e) { /* the part is not made yet */ }
+  }
+  applyParts(); applyPartsLater = applyParts;
+  // ?stand=helmet_a shows one generated mesh alone (meshes/helmet_a.json); ?creases=0 hides its inner contours
+  const standName = Q.get('stand');
+  applyStand = () => {
+    if (!standData) return;
+    const known = Object.values(PARTS).find((v) => v[0] === standName);
+    scene.addMesh(standName, standData, known ? known[1] : null, 1); scene.stand = standName; scene.showCreases = Q.get('creases') !== '0';
+  };
+  if (standName) {
+    const x = new XMLHttpRequest();                 // synchronous on purpose: a still must have its mesh before the first frame
+    x.open('GET', 'meshes/' + encodeURIComponent(standName) + '.json', false);
+    x.send();
+    if (x.status === 200) { standData = JSON.parse(x.responseText); applyStand(); }
+  }
+  if (frozenAt !== null) {
+    // a still: step to the moment in fixed steps, so the same address always gives the same picture
+    for (let t = 0; t < frozenAt; t += 1 / 30) scene.advance(1 / 30);
+    if (Q.has('flap')) { scene.flapT = num('flap', 0.4); scene.advance(0); }
+    if (Q.has('surge')) { scene.surge = num('surge', 0.8); scene.swell = scene.swellLag = scene.surge; scene.shock = 1 - scene.surge; }
+    draw();
+    addEventListener('resize', draw);
+    document.title = 'ASCII Knight (still)';
+    return;
+  }
+  // ---- the film (src/film.js). ?film=7.5 shows one moment of it as a still; ?shoot=1 renders every frame
+  // and posts each one as a PNG to the server that started this page (tools/film.py). ?fps= sets the frame rate.
+  if (Q.has('film') || Q.get('shoot') === '1') {
+    $('panel').classList.add('hidden');
+    S.hud = false; S.mode = 'still';
+    scene.nextFx = Infinity;                               // the film says when things happen
+    const F = FILM, fps = num('fps', F.FPS), dt = 1 / fps, sdt = F.SPEED / fps;
+    for (let t = 0; t < F.PREROLL; t += 1 / 60) scene.advance(1 / 60);
+    let shot = -1, fired = {};
+    /** Move the scene and the camera on by one frame of the film; draw it when asked. */
+    const step = (n, show) => {
+      const m = F.at(n * dt);
+      Object.assign(S, m.cam);
+      scene.camMode = 'still'; scene.userYaw = S.yaw; scene.userPitch = S.pitch;
+      if (m.shot !== shot) {
+        // a cut: the head is already looking at the new eye, it does not swing round after it
+        shot = m.shot; fired = {};
+        S.light = m.spec.light || 0;                   // a take may carry the key light round him
+        scene._camAngles();
+        scene.headYaw = Math.max(-1.05, Math.min(1.05, Math.atan2(Math.sin(scene.camYaw), Math.cos(scene.camYaw)))) * 0.9;
+        scene.headPitch = Math.max(-0.35, Math.min(0.3, -scene.camEl * 0.7));
+      }
+      if (m.spec.flap !== undefined && !fired.flap && m.local >= m.spec.flap) { fired.flap = 1; scene.flap(); }
+      if (m.spec.surge !== undefined && !fired.surge && m.local >= m.spec.surge) { fired.surge = 1; scene.surgeNow(); }
+      scene.advance(sdt);
+      if (show) draw();
+    };
+    const total = Math.round(F.TOTAL * fps);
+    if (Q.has('film')) {
+      const upTo = Math.min(total - 1, Math.round(num('film', 0) * fps));
+      for (let n = 0; n <= upTo; n++) step(n, n === upTo);
+      addEventListener('resize', draw);              // the window settles after the first frame: draw again
+      return;
+    }
+    // a post that fails is tried again: one lost answer must not stop the film
+    const post = (path, body) => {
+      for (let k = 0; k < 4; k++) {
+        try { const x = new XMLHttpRequest(); x.open('POST', path, false); x.send(body); if (x.status >= 200 && x.status < 300) return x.status; } catch (e) { /* again */ }
+      }
+      return 0;
+    };
+    const first = Math.round(num('from', 0)), last = Math.min(total, Math.round(num('to', total)));
+    let n = 0;
+    const run = () => {
+      const until = performance.now() + 200;
+      while (n < last && performance.now() < until) {
+        step(n, n >= first);
+        if (n >= first) { gl.finish(); post('/frame?n=' + (n - first), canvas.toDataURL('image/png')); }
+        n++;
+      }
+      if (n < last) setTimeout(run, 0); else post('/done?frames=' + (last - first), '');
+    };
+    setTimeout(() => {                                // after the window has settled
+      post('/begin?frames=' + (last - first) + '&fps=' + fps + '&w=' + canvas.width + '&h=' + canvas.height, '');
+      run();
+    }, 500);
+    return;
+  }
+  if (Q.get('selftest') === '1') {
+    // wheel over a point, then a right-drag: reports what the view did, for a check without hands
+    const r = canvas.getBoundingClientRect(), x = r.left + r.width * 0.5, y = r.top + r.height * 0.3;
+    scene.render();
+    const before = [S.zoom, S.panX, S.panY];
+    for (let q = 0; q < 6; q++) canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, clientX: x, clientY: y, bubbles: true, cancelable: true }));
+    const afterWheel = [S.zoom, S.panX, S.panY];
+    canvas.dispatchEvent(new PointerEvent('pointerdown', { button: 2, clientX: x, clientY: y, pointerId: 1, bubbles: true }));
+    canvas.dispatchEvent(new PointerEvent('pointermove', { clientX: x + 100, clientY: y + 50, pointerId: 1, bubbles: true }));
+    canvas.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, bubbles: true }));
+    const afterMove = [S.zoom, S.panX, S.panY];
+    const out = document.createElement('pre');
+    out.id = 'selftest';
+    out.textContent = JSON.stringify({ before, afterWheel, afterMove, slider: $('zoom').value, label: $('zoomV').textContent });
+    document.body.appendChild(out);
+    draw();
+    return;                                   // no animation loop: the check must end
+  }
+  let last = performance.now(), shown = 0, since = last;
+  function frame(now) {
+    const dt = Math.min((now - last) / 1000, 0.1);
+    last = now;
+    if (!S.paused) scene.advance(dt);
+    scene.shadowEvery = 2;                    // live: half of the shadow map each frame (stills and films draw it whole)
+    draw();
+    shown++;
+    if (now - since >= 500) { scene.fps = shown * 1000 / (now - since); shown = 0; since = now; }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

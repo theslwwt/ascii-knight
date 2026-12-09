@@ -1,0 +1,14 @@
+# working files that are not part of the demo
+.edge-profile/
+.edge-profile-film/
+film/
+shots/
+refs/
+refs.html
+data/
+local/
+*.log
+meshes/raw/
+meshes/suzanne.json
+ROADMAP.md
+__pycache__/
